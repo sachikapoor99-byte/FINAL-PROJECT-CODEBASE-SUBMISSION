@@ -1,0 +1,562 @@
+---
+title: 'DATA 607 Final Project: Employee Attrition Analysis'
+author: "Sachi Kapoor"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      message = FALSE,
+                      warning = FALSE)
+set.seed(123)
+```
+
+# Introduction
+
+Employee attrition (voluntary or involuntary exits from an organization) is a critical workforce outcome with direct implications for costs, productivity, and organizational culture. In this project, I analyze which factors are most strongly associated with employee attrition and assess whether it is feasible to predict which employees are most likely to leave.
+
+The goals of this analysis are to:
+
+- Explore patterns of attrition across demographic and job-related variables.
+- Build classification models to predict attrition.
+- Identify which factors are most influential in these models.
+- Provide interpretable, data-driven insights that could inform HR retention strategies.
+
+The project uses the **IBM HR Analytics Employee Attrition & Performance** dataset from Kaggle. This dataset contains 1,470 employees with a binary attrition label (Yes/No) and multiple predictors such as age, job role, monthly income, overtime, job satisfaction, and years at the company.
+
+The analysis follows the **OSEMN** data-science workflow:
+
+1. **Obtain** the data.
+2. **Scrub** (clean and pre-process) the data.
+3. **Explore** the variables and relationships.
+4. **Model** attrition using classification techniques.
+5. **Interpret** and communicate the results.
+
+# Obtain
+
+```{r packages}
+# Load required packages
+library(tidyverse)
+library(janitor)
+library(skimr)
+library(GGally)
+library(caret)
+library(pROC)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(rvest)  # for web scraping HTML tables
+```
+
+```{r import}
+# Make sure the CSV file is in your working directory in Posit
+# with this exact filename:
+# "WA_Fn-UseC_-HR-Employee-Attrition.csv"
+
+hr_raw <- readr::read_csv("data/WA_Fn-UseC_-HR-Employee-Attrition.csv")
+
+# Inspect the structure
+glimpse(hr_raw)
+```
+
+## Additional Web Data Source: Global Labour Force Context
+
+To incorporate a second type of data source, I also pulled an external workforce-related table from the web.
+Here I scrape a table from Wikipedia that lists countries and the size of their labour force. This shows how
+web data (HTML) can be integrated alongside the main CSV HR dataset.
+
+```{r labour-force-web, message=FALSE, warning=FALSE}
+# URL of a Wikipedia page with a labour-force table
+labour_url <- "https://en.wikipedia.org/wiki/List_of_countries_by_labour_force"
+
+# Read the HTML
+labour_html <- read_html(labour_url)
+
+# Extract all tables from the page
+labour_tables <- labour_html %>%
+  html_table(fill = TRUE)
+
+# Take the first table and clean it up
+labour_force_raw <- labour_tables[[1]]
+
+labour_force <- labour_force_raw %>%
+  janitor::clean_names() %>%
+  # first column is Country/Region, second is Labour force
+  dplyr::rename(
+    country_region = 1,
+    labour_force = 2
+  ) %>%
+  dplyr::filter(
+    country_region != "World",
+    !is.na(labour_force),
+    labour_force != ""
+  ) %>%
+  dplyr::mutate(
+    labour_force_millions = readr::parse_number(labour_force) / 1e6
+  )
+
+# Show the top 10 countries by labour force size
+labour_force_top10 <- labour_force %>%
+  dplyr::arrange(dplyr::desc(labour_force_millions)) %>%
+  dplyr::slice_head(n = 10)
+
+labour_force_top10
+```
+
+```{r labour-force-plot, message=FALSE, warning=FALSE}
+ggplot(labour_force_top10,
+       aes(x = reorder(country_region, labour_force_millions),
+           y = labour_force_millions)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 Countries by Labour Force Size (Web-scraped)",
+    x = "Country/Region",
+    y = "Labour force (millions)"
+  )
+```
+
+
+# Scrub (Data Cleaning & Preparation)
+
+In this section, I perform basic cleaning and create analysis-ready variables.
+
+Steps include:
+
+- Cleaning column names.
+- Converting appropriate variables to factors.
+- Checking for missing values.
+- Creating a few derived variables for easier interpretation.
+
+```{r clean}
+# Clean names to snake_case
+hr <- hr_raw %>%
+  janitor::clean_names()
+
+# View cleaned column names
+names(hr)
+```
+
+```{r convert-types}
+# Convert character variables and selected integer-coded variables to factors
+hr <- hr %>%
+  mutate(
+    attrition = factor(attrition, levels = c("No", "Yes")),
+    business_travel = factor(business_travel),
+    department = factor(department),
+    education_field = factor(education_field),
+    gender = factor(gender),
+    job_role = factor(job_role),
+    marital_status = factor(marital_status),
+    over_time = factor(over_time),
+    # Likert-style variables as ordered factors (optional)
+    education = ordered(education),
+    environment_satisfaction = ordered(environment_satisfaction),
+    job_involvement = ordered(job_involvement),
+    job_level = ordered(job_level),
+    job_satisfaction = ordered(job_satisfaction),
+    performance_rating = ordered(performance_rating),
+    relationship_satisfaction = ordered(relationship_satisfaction),
+    stock_option_level = ordered(stock_option_level),
+    work_life_balance = ordered(work_life_balance)
+  )
+
+# Confirm structure after conversion
+glimpse(hr)
+```
+
+```{r missing}
+# Check for missing values
+hr %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(),
+               names_to = "variable",
+               values_to = "n_missing") %>%
+  arrange(desc(n_missing)) %>%
+  head(10)
+```
+
+The IBM dataset is already fairly clean and contains no missing values, so no imputation is necessary.
+
+## Feature Engineering
+
+To make some patterns easier to see, I create a few additional features:
+
+- **age_group**: categories for age.
+- **tenure_group**: categories for years_at_company.
+- **income_k**: monthly income in thousands.
+
+```{r feature-engineering}
+hr <- hr %>%
+  mutate(
+    age_group = cut(
+      age,
+      breaks = c(18, 30, 40, 50, 60),
+      labels = c("18-30", "31-40", "41-50", "51-60"),
+      include.lowest = TRUE
+    ),
+    tenure_group = cut(
+      years_at_company,
+      breaks = c(-Inf, 2, 5, 10, Inf),
+      labels = c("≤2 years", "3–5 years", "6–10 years", "10+ years")
+    ),
+    income_k = monthly_income / 1000
+  )
+
+glimpse(hr)
+```
+
+# Explore (EDA)
+
+In this section, I explore the distribution of attrition and how it varies across key predictors.
+
+## Overall Attrition Rate
+
+```{r attrition-rate}
+hr %>%
+  count(attrition) %>%
+  mutate(prop = n / sum(n))
+```
+
+```{r attrition-bar-plot, fig.height=4}
+hr %>%
+  ggplot(aes(x = attrition, fill = attrition)) +
+  geom_bar() +
+  labs(
+    title = "Overall Attrition Count",
+    x = "Attrition",
+    y = "Number of Employees"
+  ) +
+  guides(fill = "none")
+```
+
+## Attrition by Categorical Variables
+
+### Attrition by Job Role
+
+```{r attrition-job-role, fig.height=5}
+hr %>%
+  ggplot(aes(x = job_role, fill = attrition)) +
+  geom_bar(position = "fill") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Attrition Rate by Job Role",
+    x = "Job Role",
+    y = "Proportion within Job Role"
+  )
+```
+
+### Attrition by Overtime
+
+```{r attrition-overtime, fig.height=4}
+hr %>%
+  ggplot(aes(x = over_time, fill = attrition)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Attrition Rate by Overtime Status",
+    x = "Overtime",
+    y = "Proportion within Overtime Group"
+  )
+```
+
+### Attrition by Tenure Group
+
+```{r attrition-tenure-group, fig.height=4}
+hr %>%
+  ggplot(aes(x = tenure_group, fill = attrition)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Attrition Rate by Tenure Group",
+    x = "Years at Company (Grouped)",
+    y = "Proportion within Tenure Group"
+  )
+```
+
+## Numeric Variables and Attrition
+
+### Distribution of Age by Attrition
+
+```{r age-attrition, fig.height=4}
+hr %>%
+  ggplot(aes(x = attrition, y = age, fill = attrition)) +
+  geom_boxplot(alpha = 0.8) +
+  labs(
+    title = "Age Distribution by Attrition",
+    x = "Attrition",
+    y = "Age"
+  ) +
+  guides(fill = "none")
+```
+
+### Distribution of Monthly Income by Attrition
+
+```{r income-attrition, fig.height=4}
+hr %>%
+  ggplot(aes(x = attrition, y = monthly_income, fill = attrition)) +
+  geom_boxplot(alpha = 0.8) +
+  labs(
+    title = "Monthly Income by Attrition",
+    x = "Attrition",
+    y = "Monthly Income"
+  ) +
+  guides(fill = "none")
+```
+
+## Correlation Among Numeric Predictors
+
+```{r correlations, fig.height=7, fig.width=7}
+# Select a subset of numeric variables for correlation
+numeric_vars <- hr %>%
+  select(
+    age,
+    distance_from_home,
+    monthly_income,
+    num_companies_worked,
+    percent_salary_hike,
+    total_working_years,
+    training_times_last_year,
+    years_at_company,
+    years_in_current_role,
+    years_since_last_promotion,
+    years_with_curr_manager
+  )
+
+GGally::ggcorr(
+  numeric_vars,
+  label = TRUE,
+  label_round = 2,
+  hjust = 0.75,
+  size = 3
+)
+```
+
+# Model (Predicting Attrition)
+
+Next, I build classification models to predict attrition. I compare at least two approaches:
+
+1. Logistic regression (interpretable baseline model).
+2. Tree-based model (classification tree and random forest).
+
+## Train / Test Split
+
+```{r split}
+set.seed(123)
+
+# Create an 80/20 train-test split
+train_index <- createDataPartition(hr$attrition, p = 0.8, list = FALSE)
+hr_train <- hr[train_index, ]
+hr_test  <- hr[-train_index, ]
+
+# Check class proportions in train and test
+prop.table(table(hr_train$attrition))
+prop.table(table(hr_test$attrition))
+```
+
+## Logistic Regression
+
+I start with a logistic regression model using a subset of predictors that are reasonable from an HR perspective: age, job level, monthly income, overtime, job role, years at company, and job satisfaction.
+
+```{r logistic-model}
+logit_model <- glm(
+  attrition ~ age + job_level + monthly_income + over_time +
+    job_role + years_at_company + job_satisfaction,
+  data = hr_train,
+  family = binomial
+)
+
+summary(logit_model)
+```
+
+### Logistic Regression Performance
+
+```{r logistic-predictions}
+# Predicted probabilities on the test set
+logit_probs <- predict(logit_model, newdata = hr_test, type = "response")
+
+# Classify using 0.5 threshold
+logit_pred_class <- ifelse(logit_probs >= 0.5, "Yes", "No") %>%
+  factor(levels = c("No", "Yes"))
+
+# Confusion matrix
+logit_cm <- caret::confusionMatrix(
+  data = logit_pred_class,
+  reference = hr_test$attrition,
+  positive = "Yes"
+)
+logit_cm
+```
+
+```{r logistic-roc, fig.height=4}
+# ROC curve and AUC
+logit_roc <- pROC::roc(
+  response = hr_test$attrition,
+  predictor = logit_probs,
+  levels = c("No", "Yes")
+)
+
+plot(logit_roc, main = "ROC Curve - Logistic Regression")
+pROC::auc(logit_roc)
+```
+
+## Classification Tree
+
+```{r tree-model}
+tree_model <- rpart(
+  attrition ~ age + job_level + monthly_income + over_time +
+    job_role + years_at_company + job_satisfaction,
+  data = hr_train,
+  method = "class",
+  control = rpart.control(cp = 0.01)
+)
+
+rpart.plot::rpart.plot(
+  tree_model,
+  main = "Classification Tree for Employee Attrition",
+  extra = 106
+)
+```
+
+```{r tree-performance}
+tree_pred <- predict(tree_model, newdata = hr_test, type = "class")
+
+tree_cm <- caret::confusionMatrix(
+  data = tree_pred,
+  reference = hr_test$attrition,
+  positive = "Yes"
+)
+tree_cm
+```
+
+## Random Forest
+
+```{r rf-model}
+set.seed(123)
+
+rf_model <- randomForest(
+  attrition ~ age + job_level + monthly_income + over_time +
+    job_role + years_at_company + job_satisfaction,
+  data = hr_train,
+  ntree = 500,
+  mtry = 3,
+  importance = TRUE
+)
+
+rf_model
+```
+
+```{r rf-performance}
+rf_pred <- predict(rf_model, newdata = hr_test, type = "prob")[, "Yes"]
+
+rf_pred_class <- ifelse(rf_pred >= 0.5, "Yes", "No") %>%
+  factor(levels = c("No", "Yes"))
+
+rf_cm <- caret::confusionMatrix(
+  data = rf_pred_class,
+  reference = hr_test$attrition,
+  positive = "Yes"
+)
+rf_cm
+```
+
+```{r rf-roc, fig.height=4}
+rf_roc <- pROC::roc(
+  response = hr_test$attrition,
+  predictor = rf_pred,
+  levels = c("No", "Yes")
+)
+
+plot(rf_roc, main = "ROC Curve - Random Forest")
+pROC::auc(rf_roc)
+```
+
+```{r rf-importance, fig.height=4}
+varImpPlot(rf_model, main = "Random Forest Variable Importance")
+```
+
+# Interpret (Results & Discussion)
+
+In this section, I summarize the main findings from the models and connect them back to HR practice.
+
+## Model Comparison
+
+```{r model-metrics}
+model_metrics <- tibble(
+  model = c("Logistic Regression", "Classification Tree", "Random Forest"),
+  accuracy = c(
+    logit_cm$overall["Accuracy"],
+    tree_cm$overall["Accuracy"],
+    rf_cm$overall["Accuracy"]
+  ),
+  kappa = c(
+    logit_cm$overall["Kappa"],
+    tree_cm$overall["Kappa"],
+    rf_cm$overall["Kappa"]
+  ),
+  sensitivity = c(
+    logit_cm$byClass["Sensitivity"],
+    tree_cm$byClass["Sensitivity"],
+    rf_cm$byClass["Sensitivity"]
+  ),
+  specificity = c(
+    logit_cm$byClass["Specificity"],
+    tree_cm$byClass["Specificity"],
+    rf_cm$byClass["Specificity"]
+  )
+)
+
+model_metrics
+```
+
+You can also visualize the accuracy of each model:
+
+```{r model-metrics-plot, fig.height=4}
+model_metrics %>%
+  ggplot(aes(x = model, y = accuracy)) +
+  geom_col() +
+  ylim(0, 1) +
+  labs(
+    title = "Model Accuracy Comparison",
+    x = "Model",
+    y = "Accuracy"
+  )
+```
+
+## Key Insights
+
+Overall attrition rate: In this dataset, only a minority of employees have left the organization (roughly one out of six). This relatively low attrition rate creates a class imbalance, which helps explain why even the better‐performing models still make some mistakes when identifying leavers.
+
+Overtime and attrition: Overtime stands out as one of the clearest risk factors. Employees who report working overtime show a noticeably higher probability of attrition than those who do not, suggesting that workload and potential burnout are important drivers of turnover.
+
+Tenure and career stage: Attrition is concentrated among employees with shorter tenure at the company. Newer employees (especially those in the lowest tenure group) are more likely to leave than long‐tenured staff, which is consistent with the idea that the first few years are a critical period for engagement and retention.
+
+Compensation and job level: Lower monthly income and lower job levels are generally associated with higher attrition. While these relationships are not the only drivers of turnover, they indicate that perceived growth opportunities and compensation competitiveness play a meaningful role in employees’ decisions to stay or leave.
+
+Model performance: Among the models fit in this project, the random forest achieves the best overall performance (in terms of accuracy and AUC), followed by the logistic regression model. The single classification tree is easier to visualize but performs less well. This trade-off between predictive power and interpretability is important when deciding which model to use in practice.
+
+Variable importance: In the tree-based models, overtime status, job role, monthly income, and years at the company emerge as some of the most influential predictors of attrition. These results align with the patterns observed in the exploratory analysis and provide additional evidence that workload, role, compensation, and tenure are key factors to monitor.
+
+#Conclusion and Next Steps
+
+This project applied the OSEMN workflow to the IBM HR Employee Attrition dataset, moving from data acquisition and cleaning through exploration, modeling, and interpretation. The analysis shows that attrition is relatively infrequent but not random: it is systematically related to overtime, tenure, compensation, job role, and other job-related characteristics. The classification models, especially the random forest, are able to capture these patterns and predict attrition with reasonable accuracy given the class imbalance.
+
+From an HR perspective, the findings suggest several practical takeaways. First, monitoring overtime and workload may help identify employees who are at higher risk of leaving due to stress or burnout. Second, the higher attrition rates among newer employees highlight the importance of strong onboarding, mentoring, and early-career development programs. Third, the links between attrition, pay, and job level underscore the need for transparent career paths and competitive compensation, particularly in roles and levels where turnover is most common.
+
+If more time and data were available, useful next steps would include tuning the models with cross-validation, exploring additional algorithms (such as gradient boosting), and testing for potential fairness issues across demographic groups. Applying similar models to other time periods or organizations would also help assess how generalizable these patterns are and how predictive analytics could be integrated into a broader retention strategy.
+**Next steps** for further work might include:
+
+- Trying additional machine-learning models (e.g., gradient boosting, XGBoost).
+- Performing hyperparameter tuning using cross-validation.
+- Exploring fairness and bias to ensure that predictive models do not systematically disadvantage particular demographic groups.
+- Validating models on data from other organizations or time periods.
